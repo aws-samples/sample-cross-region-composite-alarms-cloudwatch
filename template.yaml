@@ -1,0 +1,376 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Cross-Region CloudWatch alarm mirroring. Deploy this stack once, in the
+  preferred Region (where the composite alarm will live). A scheduled Lambda
+  function discovers tagged alarms in the listed source Regions, publishes
+  their states as custom metrics in this Region, and creates a mirror alarm
+  for each. Compose the mirror alarms, local alarms, and the pipeline health
+  alarm into a composite alarm manually after deployment. No resources are
+  created in source Regions.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Alarm enrollment }
+        Parameters: [AlarmTagKey, AlarmTagValue, SourceRegions]
+      - Label: { default: Mirroring behavior }
+        Parameters: [MetricNamespace, MirrorAlarmPrefix, PollRateMinutes]
+      - Label: { default: Notifications (optional) }
+        Parameters: [HealthAlarmSnsTopicArn]
+    ParameterLabels:
+      AlarmTagKey: { default: Enrollment tag key }
+      AlarmTagValue: { default: Enrollment tag value }
+      SourceRegions: { default: Source Regions to poll }
+      MetricNamespace: { default: Custom metric namespace }
+      MirrorAlarmPrefix: { default: Mirror alarm name prefix }
+      PollRateMinutes: { default: Poll rate (minutes) }
+
+Parameters:
+  AlarmTagKey:
+    Type: String
+    Default: cross-region-mirror
+    Description: >-
+      Tag key that enrolls a source alarm into mirroring. Add this tag to any
+      alarm (metric or composite) in a source Region to start mirroring it;
+      remove the tag to stop. No alarm is modified by this solution.
+  AlarmTagValue:
+    Type: String
+    Default: enabled
+    Description: >-
+      Tag value that must accompany the tag key. Alarms carrying the key with
+      a different value are ignored.
+  SourceRegions:
+    Type: String
+    AllowedPattern: '^[a-z0-9-]+(,\s*[a-z0-9-]+)*$'
+    Description: >-
+      Comma-separated list of Regions to poll for tagged alarms, for example
+      eu-west-1,us-west-1. To onboard another Region later, update this
+      parameter and update the stack - the only change a new Region requires.
+      Do not include the Region this stack is deployed in unless you also
+      want local alarms mirrored.
+  MetricNamespace:
+    Type: String
+    Default: CrossRegionAlarm
+    AllowedPattern: '^[^:].{0,254}$'
+    Description: >-
+      CloudWatch custom namespace the mirrored states and heartbeat are
+      published into. The function's IAM policy restricts PutMetricData to
+      exactly this namespace.
+  MirrorAlarmPrefix:
+    Type: String
+    Default: 'XR-Mirror-'
+    AllowedPattern: '^[A-Za-z0-9._-]{1,50}$'
+    Description: >-
+      Name prefix for automatically created mirror alarms
+      (prefix + source Region + source alarm name). The function's IAM policy
+      only permits creating alarms that start with this prefix, in this
+      Region and account.
+  PollRateMinutes:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 5
+    Description: >-
+      How often the function polls source Regions. 1 minute gives the lowest
+      mirroring latency; higher values add latency but do not reduce metric
+      or alarm cost, which is per metric, not per datapoint.
+  HealthAlarmSnsTopicArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(arn:[a-z-]+:sns:[a-z0-9-]+:[0-9]{12}:.+)?$'
+    Description: >-
+      Optional. ARN of an SNS topic to notify when the pipeline health alarm
+      changes state. Leave empty if the health alarm is only consumed as a
+      child of your composite alarm, which carries its own notifications.
+
+Conditions:
+  HasHealthTopic: !Not [!Equals [!Ref HealthAlarmSnsTopicArn, '']]
+  IsOneMinutePolling: !Equals [!Ref PollRateMinutes, 1]
+
+Resources:
+
+  # Execution role for the mirror function. Discovery and read actions do
+  # not support resource-level permissions, so they use a wildcard resource.
+  # The two write actions are constrained: metrics to one namespace, alarm
+  # creation to the mirror prefix in this Region and account only.
+  MirrorFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+
+  MirrorFunctionPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Roles: [!Ref MirrorFunctionRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: WriteFunctionLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            # Scoped to this function's own log group.
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-alarm-mirror'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-alarm-mirror:*'
+          - Sid: DiscoverTaggedAlarmsInSourceRegions
+            Effect: Allow
+            Action: tag:GetResources
+            Resource: '*'
+          - Sid: ReadSourceAlarmStates
+            Effect: Allow
+            Action: cloudwatch:DescribeAlarms
+            Resource: '*'
+          - Sid: PublishMirrorMetricsToOneNamespaceOnly
+            Effect: Allow
+            Action: cloudwatch:PutMetricData
+            Resource: '*'
+            Condition:
+              StringEquals:
+                cloudwatch:namespace: !Ref MetricNamespace
+          - Sid: CreateMirrorAlarmsOnly
+            Effect: Allow
+            Action: cloudwatch:PutMetricAlarm
+            # Region and account resolve at deployment time; nothing is
+            # hardcoded. Only alarms carrying the mirror prefix, in the
+            # Region this stack is deployed in, can be created.
+            Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${MirrorAlarmPrefix}*'
+
+  # The mirror function. A fully commented version of this code is published
+  # alongside the article; comments here are condensed to fit inline.
+  # Reserved concurrency of 1 guarantees polls never overlap, so the
+  # reconciliation step can never race against a parallel run.
+  MirrorFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: MirrorFunctionPolicy
+    Metadata:
+      guard:
+        SuppressedRules:
+          - LAMBDA_INSIDE_VPC
+          - LAMBDA_DLQ_CHECK
+      cfn_nag:
+        rules_to_suppress:
+          - id: W89
+            reason: >-
+              LAMBDA_INSIDE_VPC not applicable. This function calls only
+              public AWS service API endpoints (CloudWatch and the Resource
+              Groups Tagging API) in the preferred and source Regions, and
+              accesses no VPC-resident resources. It reads alarm state, not
+              the monitored resources themselves. Placing it in a VPC would
+              require NAT gateways or per-Region interface endpoints for
+              cross-Region API access, with no security benefit: it has no
+              inbound network surface and every AWS action it can take is
+              constrained by IAM (namespace-scoped PutMetricData,
+              prefix/Region/account-scoped PutMetricAlarm).
+      # LAMBDA_DLQ_CHECK suppressed above via guard.SuppressedRules (no
+      # cfn_nag W-id maps to the DLQ check). The function is invoked by a
+      # schedule with an empty payload, so a dropped invocation has no
+      # replay value: every run republishes the complete current state of
+      # all enrolled alarms, so the next run fully repairs any missed one.
+      # Failed or missing runs are detected by the PipelineHeartbeat metric
+      # and XR-Pipeline-Health alarm. The heartbeat is published only when
+      # every listed Region is read and every missing mirror is created,
+      # which makes it strictly stronger than a DLQ. A DLQ would add
+      # infrastructure that is never legitimately consumed.
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-alarm-mirror'
+      Description: >-
+        Polls source Regions for tagged alarms, mirrors their states as
+        custom metrics, and creates missing mirror alarms.
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 30
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt MirrorFunctionRole.Arn
+      Environment:
+        Variables:
+          ALARM_TAG_KEY: !Ref AlarmTagKey
+          ALARM_TAG_VALUE: !Ref AlarmTagValue
+          SOURCE_REGIONS: !Ref SourceRegions
+          METRIC_NAMESPACE: !Ref MetricNamespace
+          MIRROR_PREFIX: !Ref MirrorAlarmPrefix
+      Code:
+        ZipFile: |
+          import hashlib
+          import os
+          import boto3
+          from botocore.config import Config
+          from botocore.exceptions import BotoCoreError, ClientError
+
+          TAG_KEY = os.environ["ALARM_TAG_KEY"]
+          TAG_VALUE = os.environ["ALARM_TAG_VALUE"]
+          SOURCE_REGIONS = [r.strip() for r in os.environ["SOURCE_REGIONS"].split(",")]
+          NAMESPACE = os.environ["METRIC_NAMESPACE"]
+          PREFIX = os.environ["MIRROR_PREFIX"]
+          ERRS = (BotoCoreError, ClientError)
+          # Fail fast on unreachable Regions.
+          CFG = Config(connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 2, "mode": "standard"})
+          cw_local = boto3.client("cloudwatch")
+          _clients = {}
+
+          def dims(name, region):
+              return [{"Name": "AlarmName", "Value": name},
+                      {"Name": "SourceRegion", "Value": region}]
+
+          def mirror_name(name, region):
+              # Max 255 chars; a hash keeps long names unique.
+              m = PREFIX + region + "-" + name
+              if len(m) <= 255:
+                  return m
+              return m[:246] + "-" + hashlib.sha256(m.encode()).hexdigest()[:8]
+
+          def collect(region):
+              # (name, 1 if ALARM else 0) per tagged alarm.
+              if region not in _clients:
+                  _clients[region] = [boto3.client(s, region_name=region, config=CFG)
+                                      for s in ("resourcegroupstaggingapi", "cloudwatch")]
+              tagging, cw = _clients[region]
+              names = [r["ResourceARN"].split(":alarm:", 1)[1]
+                       for page in tagging.get_paginator("get_resources").paginate(
+                           TagFilters=[{"Key": TAG_KEY, "Values": [TAG_VALUE]}],
+                           ResourceTypeFilters=["cloudwatch:alarm"])
+                       for r in page["ResourceTagMappingList"]]
+              out = []
+              for i in range(0, len(names), 100):
+                  resp = cw.describe_alarms(AlarmNames=names[i:i + 100], MaxRecords=100,
+                                            AlarmTypes=["MetricAlarm", "CompositeAlarm"])
+                  for a in resp.get("MetricAlarms", []) + resp.get("CompositeAlarms", []):
+                      out.append((a["AlarmName"], 1.0 if a["StateValue"] == "ALARM" else 0.0))
+              return out
+
+          def reconcile(discovered):
+              # Create missing mirrors; never update or delete.
+              existing = set()
+              for page in cw_local.get_paginator("describe_alarms").paginate(
+                      AlarmNamePrefix=PREFIX):
+                  existing.update(a["AlarmName"] for a in page["MetricAlarms"])
+              created = failed = 0
+              for name, region in discovered:
+                  m = mirror_name(name, region)
+                  if m in existing:
+                      continue
+                  try:
+                      # 1-of-1: source already evaluated.
+                      cw_local.put_metric_alarm(
+                          AlarmName=m, AlarmDescription="Mirrors alarm '%s' in %s" % (name, region),
+                          Namespace=NAMESPACE, MetricName="MirroredAlarmState",
+                          Dimensions=dims(name, region), Statistic="Maximum", Period=60,
+                          EvaluationPeriods=1, DatapointsToAlarm=1, Threshold=1.0,
+                          ComparisonOperator="GreaterThanOrEqualToThreshold",
+                          TreatMissingData="missing")
+                      created += 1
+                  except ERRS as err:
+                      print("Could not create %s: %s" % (m, err))
+                      failed += 1
+              return created, failed
+
+          def lambda_handler(event, context):
+              data, discovered, bad = [], [], []
+              for region in SOURCE_REGIONS:
+                  try:
+                      states = collect(region)
+                  except ERRS as err:
+                      # Other Regions still publish.
+                      print("Could not read %s: %s" % (region, err))
+                      bad.append(region)
+                      continue
+                  for name, value in states:
+                      discovered.append((name, region))
+                      data.append({"MetricName": "MirroredAlarmState", "Value": value,
+                                   "Dimensions": dims(name, region), "Unit": "Count"})
+              created, failed = reconcile(discovered)
+              # Heartbeat only if all succeeded.
+              if not bad and not failed:
+                  data.append({"MetricName": "PipelineHeartbeat", "Value": 1.0, "Unit": "Count"})
+              for i in range(0, len(data), 1000):
+                  cw_local.put_metric_data(Namespace=NAMESPACE, MetricData=data[i:i + 1000])
+              return {"published": len(data), "mirrorsCreated": created,
+                      "mirrorsFailed": failed, "failedRegions": bad}
+
+  # Role EventBridge Scheduler assumes to invoke the function.
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+
+  SchedulePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Roles: [!Ref ScheduleRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !GetAtt MirrorFunction.Arn
+
+  # The only trigger in the solution. It does not change as alarms are added.
+  MirrorSchedule:
+    Type: AWS::Scheduler::Schedule
+    DependsOn: SchedulePolicy
+    Properties:
+      Description: Invokes the cross-Region alarm mirror function.
+      ScheduleExpression: !If
+        - IsOneMinutePolling
+        - 'rate(1 minute)'
+        - !Sub 'rate(${PollRateMinutes} minutes)'
+      FlexibleTimeWindow: { Mode: 'OFF' }
+      State: ENABLED
+      Target:
+        Arn: !GetAtt MirrorFunction.Arn
+        RoleArn: !GetAtt ScheduleRole.Arn
+
+  # Fires if the heartbeat stops: the function is not running, a listed
+  # source Region could not be read, or a mirror alarm could not be created.
+  # Missing heartbeat is breaching.
+  # Include this alarm, joined by OR, in every composite you build.
+  PipelineHealthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: XR-Pipeline-Health
+      AlarmDescription: >-
+        Cross-Region alarm mirroring is not publishing its heartbeat. The
+        function is not running, a listed source Region could not be read, or
+        a mirror alarm could not be created. Check the function log. Affected
+        mirror alarm states are stale until this recovers.
+      Namespace: !Ref MetricNamespace
+      MetricName: PipelineHeartbeat
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [HasHealthTopic, [!Ref HealthAlarmSnsTopicArn], !Ref 'AWS::NoValue']
+      OKActions: !If [HasHealthTopic, [!Ref HealthAlarmSnsTopicArn], !Ref 'AWS::NoValue']
+
+Outputs:
+  MirrorFunctionName:
+    Description: Lambda function performing the mirroring.
+    Value: !Ref MirrorFunction
+  PipelineHealthAlarmName:
+    Description: Include this alarm (OR) in every composite alarm you build.
+    Value: !Ref PipelineHealthAlarm
+  NextSteps:
+    Description: What to do after the stack completes.
+    Value: >-
+      1) Tag source alarms with the enrollment tag. 2) Wait ~2 minutes for
+      mirror alarms to appear. 3) Create a composite alarm over the mirror
+      alarms, local alarms, and XR-Pipeline-Health.

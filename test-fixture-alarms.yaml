@@ -1,0 +1,243 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  TEST FIXTURE ONLY. Creates five metric alarms and one composite alarm on a
+  synthetic metric so a Region has realistic alarms to mirror. Deploy the same
+  template in every source Region. Alarms never breach on their own: drive
+  them with set-alarm-state. Optionally tags a chosen subset for mirroring.
+
+Parameters:
+  WorkloadName:
+    Type: String
+    Default: Payments
+    AllowedPattern: '^[A-Za-z0-9-]{1,30}$'
+    Description: >-
+      Short workload label used in every alarm name, e.g. Payments. Alarm names
+      become <Region>-<WorkloadName>-<Signal>, so mirrored alarms from
+      different Regions stay distinguishable in the preferred Region.
+  TagForMirroring:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      true = apply the enrollment tag (cross-region-mirror=enabled) to the
+      first two metric alarms and the composite at creation time. false = create
+      alarms untagged so you can tag them manually in the console and observe
+      discovery timing. Manual tagging is the better test of the article's claim.
+  MirrorTagKey:
+    Type: String
+    Default: cross-region-mirror
+    Description: Enrollment tag key. Must match the mirror stack's AlarmTagKey.
+  MirrorTagValue:
+    Type: String
+    Default: enabled
+    Description: Enrollment tag value. Must match the mirror stack's AlarmTagValue.
+  AlarmNotificationTopicArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(arn:[a-z-]+:sns:[a-z0-9-]+:[0-9]{12}:.+)?$'
+    Description: >-
+      Optional. SNS topic ARN to notify on state changes of the test alarms.
+      Leave empty (default): these are inert fixtures meant to be driven with
+      set-alarm-state and observed through their mirrors, so notifications
+      are not needed and would only add noise during testing.
+
+Conditions:
+  Tagged: !Equals [!Ref TagForMirroring, 'true']
+  HasTopic: !Not [!Equals [!Ref AlarmNotificationTopicArn, '']]
+
+Resources:
+
+  # ---- Five metric alarms -------------------------------------------------
+  # All watch a synthetic metric that never receives breaching data, so they
+  # sit at OK (missing data treated as notBreaching) until you force them.
+  # Names imitate a real workload so mirrored alarms read naturally.
+
+  ApiErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_ALARM_ACTION_CHECK
+      # Test fixture: alarms are deliberately inert. They exist to be forced
+      # with set-alarm-state and mirrored into another Region; notification
+      # actions would add noise. An optional topic can be supplied via the
+      # AlarmNotificationTopicArn parameter if actions are required.
+    Properties:
+      AlarmName: !Sub '${AWS::Region}-${WorkloadName}-API-5xx-Rate'
+      AlarmDescription: TEST FIXTURE - simulated API 5xx error rate alarm.
+      Namespace: !Sub 'TestFixture/${WorkloadName}'
+      MetricName: Api5xxRate
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      OKActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      InsufficientDataActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      Tags: !If
+        - Tagged
+        - [{ Key: !Ref MirrorTagKey, Value: !Ref MirrorTagValue }]
+        - !Ref AWS::NoValue
+
+  ApiLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_ALARM_ACTION_CHECK
+      # Test fixture: alarms are deliberately inert. They exist to be forced
+      # with set-alarm-state and mirrored into another Region; notification
+      # actions would add noise. An optional topic can be supplied via the
+      # AlarmNotificationTopicArn parameter if actions are required.
+    Properties:
+      AlarmName: !Sub '${AWS::Region}-${WorkloadName}-API-Latency-p99'
+      AlarmDescription: TEST FIXTURE - simulated API p99 latency alarm.
+      Namespace: !Sub 'TestFixture/${WorkloadName}'
+      MetricName: ApiLatencyP99
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 2000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      OKActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      InsufficientDataActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      Tags: !If
+        - Tagged
+        - [{ Key: !Ref MirrorTagKey, Value: !Ref MirrorTagValue }]
+        - !Ref AWS::NoValue
+
+  DatabaseCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_ALARM_ACTION_CHECK
+      # Test fixture: alarms are deliberately inert. They exist to be forced
+      # with set-alarm-state and mirrored into another Region; notification
+      # actions would add noise. An optional topic can be supplied via the
+      # AlarmNotificationTopicArn parameter if actions are required.
+    Properties:
+      AlarmName: !Sub '${AWS::Region}-${WorkloadName}-DB-CPU'
+      AlarmDescription: TEST FIXTURE - simulated database CPU alarm.
+      Namespace: !Sub 'TestFixture/${WorkloadName}'
+      MetricName: DbCpuUtilization
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 90
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      OKActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      InsufficientDataActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+
+  QueueDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_ALARM_ACTION_CHECK
+      # Test fixture: alarms are deliberately inert. They exist to be forced
+      # with set-alarm-state and mirrored into another Region; notification
+      # actions would add noise. An optional topic can be supplied via the
+      # AlarmNotificationTopicArn parameter if actions are required.
+    Properties:
+      AlarmName: !Sub '${AWS::Region}-${WorkloadName}-Queue-Depth'
+      AlarmDescription: TEST FIXTURE - simulated queue backlog alarm.
+      Namespace: !Sub 'TestFixture/${WorkloadName}'
+      MetricName: QueueDepth
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      OKActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      InsufficientDataActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+
+  DirectConnectAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_ALARM_ACTION_CHECK
+      # Test fixture: alarms are deliberately inert. They exist to be forced
+      # with set-alarm-state and mirrored into another Region; notification
+      # actions would add noise. An optional topic can be supplied via the
+      # AlarmNotificationTopicArn parameter if actions are required.
+    Properties:
+      # Stands in for a real DX ConnectionState alarm - the article's headline
+      # AND-logic example. Mirror this one from two Regions to test it.
+      AlarmName: !Sub '${AWS::Region}-${WorkloadName}-DX-Connection-Down'
+      AlarmDescription: TEST FIXTURE - simulated Direct Connect connection-down alarm.
+      Namespace: !Sub 'TestFixture/${WorkloadName}'
+      MetricName: DxConnectionState
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      OKActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      InsufficientDataActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+
+  # ---- Regional composite ---------------------------------------------------
+  # Aggregates the workload's alarms in this Region. Tag THIS to test the
+  # "mirror a source-Region composite" pattern: one mirror in the preferred
+  # Region then represents the whole Regional workload.
+
+  WorkloadComposite:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Metadata:
+      guard:
+        SuppressedRules:
+          - CLOUDWATCH_ALARM_ACTION_CHECK
+      # Test fixture: alarms are deliberately inert. They exist to be forced
+      # with set-alarm-state and mirrored into another Region; notification
+      # actions would add noise. An optional topic can be supplied via the
+      # AlarmNotificationTopicArn parameter if actions are required.
+    Properties:
+      AlarmName: !Sub '${AWS::Region}-${WorkloadName}-Workload-Composite'
+      AlarmDescription: TEST FIXTURE - Regional roll-up of the workload alarms.
+      AlarmRule: !Sub >-
+        ALARM("${ApiErrorRateAlarm}")
+        OR ALARM("${ApiLatencyAlarm}")
+        OR ALARM("${DatabaseCpuAlarm}")
+        OR ALARM("${QueueDepthAlarm}")
+      AlarmActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      OKActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      InsufficientDataActions: !If [HasTopic, [!Ref AlarmNotificationTopicArn], !Ref 'AWS::NoValue']
+      Tags: !If
+        - Tagged
+        - [{ Key: !Ref MirrorTagKey, Value: !Ref MirrorTagValue }]
+        - !Ref AWS::NoValue
+
+Outputs:
+  AlarmNames:
+    Description: Metric alarm names created in this Region (for set-alarm-state).
+    Value: !Join
+      - ', '
+      - - !Ref ApiErrorRateAlarm
+        - !Ref ApiLatencyAlarm
+        - !Ref DatabaseCpuAlarm
+        - !Ref QueueDepthAlarm
+        - !Ref DirectConnectAlarm
+  CompositeAlarmName:
+    Description: Regional composite alarm. Tag it to test composite mirroring.
+    Value: !Ref WorkloadComposite
+  ForceAlarmExample:
+    Description: >-
+      Example command to force a tagged alarm into ALARM for testing. With
+      TagForMirroring=true, its mirror and the Regional composite's mirror follow.
+    Value: !Sub >-
+      aws cloudwatch set-alarm-state --region ${AWS::Region}
+      --alarm-name "${ApiErrorRateAlarm}" --state-value ALARM
+      --state-reason test
